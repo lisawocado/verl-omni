@@ -209,9 +209,13 @@ class DiffusionTaskRunnerV1:
         self.config = config
 
         # initialize transfer queue inside the Ray task runner
+        os.environ.setdefault("TQ_ENABLE_KV_GLOBAL_LOCK", "1")
         tq.init(config.transfer_queue)
         primary_error = None
         try:
+            from verl_omni.utils.tq_publication import require_global_kv_lock
+
+            require_global_kv_lock()
             trainer_cls = get_diffusion_trainer_cls(config.trainer.v1.trainer_mode)
             self.trainer = trainer_cls(config=config)
             self.trainer.init()

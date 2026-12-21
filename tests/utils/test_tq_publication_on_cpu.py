@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import weakref
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import MethodType, SimpleNamespace
 from typing import Any
@@ -29,7 +30,7 @@ from transfer_queue import KVBatchMeta
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
 
 from verl_omni.agent_loop import diffusion_agent_loop_tq
-from verl_omni.agent_loop.diffusion_agent_loop import _InternalDiffusionAgentLoopOutput
+from verl_omni.agent_loop.diffusion_agent_loop import DiffusionAgentLoopWorker, _InternalDiffusionAgentLoopOutput
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1 import tq_utils
@@ -810,6 +811,38 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
     )
     from verl_omni.utils.tq_publication import SupersededPublicationError
 
+    async def _no_global_lock(_tq_mod: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(tq_publication, "_has_global_kv_lock", _no_global_lock)
+    gate_live_read = False
+    with pytest.raises(RuntimeError, match="needs the KV global lock"):
+        await PromptPublication("p4", 1, attempt_id="nolock").begin(live_mod)
+    assert set_calls == 0 and records["p4"][1]["status"] == "pending"
+    gate_live_read = True
+    lease_checks = 0
+    lose_lease_on_exit = False
+
+    class _FakeLease:
+        def check(self) -> None:
+            nonlocal lease_checks
+            lease_checks += 1
+
+    async def _has_lock(_tq_mod: Any) -> bool:
+        return True
+
+    @asynccontextmanager
+    async def _fake_global_lock(keys, partition_id, timeout=None, lease_s=30):
+        nonlocal lose_lease_on_exit
+        del keys, partition_id, timeout, lease_s
+        yield _FakeLease()
+        if lose_lease_on_exit:
+            lose_lease_on_exit = False
+            raise tq_publication.tq.kv_lock.LockLostError("lease lost during abort")
+
+    monkeypatch.setattr(tq_publication, "_has_global_kv_lock", _has_lock)
+    monkeypatch.setattr(tq_publication.tq.kv_lock, "async_kv_global_lock", _fake_global_lock)
+
     live_pub = PromptPublication("p4", 1, attempt_id="a1")
     t_live = asyncio.create_task(live_pub.begin(live_mod))
     await live_in_read.wait()
@@ -826,12 +859,13 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
     await in_clear.wait()
     newer_pub = PromptPublication("p4", 1, attempt_id="a2")
     newer_begin = asyncio.create_task(newer_pub.begin(live_mod))
-    await asyncio.sleep(0)
-    assert not newer_pub.writer_claimed
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert not newer_pub.writer_claimed and records["p4"][1][TAG_PUBLICATION_WRITER_ID] == "a1"
     release_clear.set()
     await asyncio.gather(clear_task, newer_begin)
     assert newer_pub.writer_claimed and records["p4"][1][TAG_PUBLICATION_WRITER_ID] == "a2"
-    assert cleared_indexes == [[11]]
+    assert cleared_indexes == [[11]] and lease_checks > 0
     records["p4_0_0"] = (15, newer_pub.row_tag(0))
     index_to_key[15] = "p4_0_0"
     with pytest.raises(SupersededPublicationError):
@@ -879,13 +913,12 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
 
     abort_pub = PromptPublication("pmiss", 1, attempt_id="m2")
     abort_pub.writer_claimed = True
-    abort_pub._commit_dispatched = True
     abort_reads = 0
 
     async def fail_put_lookup(*, keys, partition_id, create=False):
         nonlocal abort_reads
         abort_reads += 1
-        if abort_reads == 2:
+        if abort_reads == 1:
             raise ConnectionError("lookup failed before failure tag write")
         return await orig_retrieve(keys=keys, partition_id=partition_id, create=create)
 
@@ -894,6 +927,20 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
     assert await abort_pub.abort(live_mod, pending_keys=(), mark_failure=True, stamp_attempt=True) is True
     live_client.async_kv_retrieve_meta = orig_retrieve
 
+    records["plost"] = (40, {"is_prompt": True, "status": "running", TAG_PUBLICATION_WRITER_ID: "l1"})
+    index_to_key[40] = "plost"
+    lost_pub = PromptPublication("plost", 1, attempt_id="l1")
+    lost_pub.writer_claimed = True
+    lose_lease_on_exit = True
+    assert await lost_pub.abort(live_mod, pending_keys=(), mark_failure=True, stamp_attempt=True) is False
+    assert not lose_lease_on_exit and records["plost"][1]["status"] == "failure"
+    assert await lost_pub.abort(live_mod, pending_keys=(), mark_failure=True, stamp_attempt=True) is True
+
+    async with abort_pub.lock_prompt(live_mod):
+        with pytest.raises(RuntimeError, match="Cannot nest prompt lock"):
+            async with PromptPublication("other", 1).lock_prompt(live_mod):
+                pass
+
     async def fail_set_meta(meta):
         del meta
         raise RuntimeError("failure write boom")
@@ -901,7 +948,19 @@ async def test_setup_errors_sync_spawn_error_and_cancelled_contract_error(monkey
     live_client.async_set_custom_meta = fail_set_meta
     with pytest.raises(RuntimeError, match="failure write boom"):
         await PromptPublication.abort_unclaimed("p_pending", "train", tq_mod=live_mod)
+
+    monkeypatch.setattr(tq_publication, "_probe_global_kv_lock", lambda: False)
+    with pytest.raises(RuntimeError, match="needs the KV global lock"):
+        tq_publication.require_global_kv_lock()
+    monkeypatch.setattr(DiffusionAgentLoopWorker, "__init__", lambda self, *args, **kwargs: None)
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "init", lambda *args, **kwargs: None)
+    with pytest.raises(RuntimeError, match="needs the KV global lock"):
+        DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class()
+    monkeypatch.setattr(tq_publication, "_probe_global_kv_lock", lambda: True)
+    tq_publication.require_global_kv_lock()
     monkeypatch.setattr(tq_publication.tq.interface, "_TQ_CLIENT", None)
+    monkeypatch.setattr(tq_publication, "_probe_global_kv_lock", lambda: False)
+    tq_publication.require_global_kv_lock()
 
 
 @pytest.mark.asyncio
@@ -928,15 +987,16 @@ async def test_capture_probe_preserves_field_check_and_reconcile_abort_resolves_
     assert "p1_0_0" not in fake_tq.fields["train"]
     monkeypatch.delenv(CAPTURE_DIR_ENV, raising=False)
 
-    async def _check_reconcile(applied: bool, *, fail_list_budget: int | None = None, fail_after_clear: bool = False):
+    async def _check_reconcile(applied: bool, *, fail_list_budget: int | None = None, fail_clear_once: bool = False):
         tag_budget = "n" if fail_list_budget is None else str(fail_list_budget)
-        uid = f"rec{int(applied)}{tag_budget}{int(fail_after_clear)}"
+        uid = f"rec{int(applied)}{tag_budget}{int(fail_clear_once)}"
         fake_tq.seed_prompt(uid, step=1)
         outage = False
         remaining_failures = fail_list_budget
-        post_clear_failed = False
+        clear_failed = False
         orig_put = fake_tq.async_kv_put
         orig_list = fake_tq.async_kv_list
+        orig_clear = fake_tq.async_kv_clear
 
         async def flaky_put(*, key, partition_id, tag=None, fields=None):
             nonlocal outage
@@ -948,13 +1008,8 @@ async def test_capture_probe_preserves_field_check_and_reconcile_abort_resolves_
             return await orig_put(key=key, partition_id=partition_id, tag=tag, fields=fields)
 
         async def flaky_list(partition_id=None):
-            nonlocal remaining_failures, post_clear_failed
-            if outage:
-                if fail_after_clear:
-                    if f"{uid}_0_0" not in fake_tq.fields["train"] and not post_clear_failed:
-                        post_clear_failed = True
-                        raise ConnectionError("lookup failed after row clear")
-                    return await orig_list(partition_id)
+            nonlocal remaining_failures
+            if outage and not fail_clear_once:
                 if remaining_failures is None:
                     raise ConnectionError("controller unreachable")
                 if remaining_failures > 0:
@@ -962,13 +1017,21 @@ async def test_capture_probe_preserves_field_check_and_reconcile_abort_resolves_
                     raise ConnectionError("transient read error")
             return await orig_list(partition_id)
 
+        async def flaky_clear(*, keys, partition_id):
+            nonlocal clear_failed
+            if outage and fail_clear_once and not clear_failed:
+                clear_failed = True
+                raise ConnectionError("storage clear failed after failure tag")
+            return await orig_clear(keys=keys, partition_id=partition_id)
+
         monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", flaky_put)
         monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_list", flaky_list)
+        monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_clear", flaky_clear)
         worker = _make_worker(lambda s, *a, **kw: asyncio.sleep(0, result=_output(step=1)), n=1)
         await _run(worker, uid, step=1)
         assert len(worker.background_tasks) == 1
-        if fail_after_clear:
-            assert fake_tq.tags["train"][uid]["status"] == "running" and f"{uid}_0_0" not in fake_tq.fields["train"]
+        if fail_clear_once:
+            assert fake_tq.tags["train"][uid]["status"] == "failure" and f"{uid}_0_0" in fake_tq.fields["train"]
         else:
             assert f"{uid}_0_0" in fake_tq.fields["train"]
         if fail_list_budget is None:
@@ -981,11 +1044,12 @@ async def test_capture_probe_preserves_field_check_and_reconcile_abort_resolves_
             assert fake_tq.tags["train"][uid]["status"] == "failure" and f"{uid}_0_0" not in fake_tq.fields["train"]
         monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", orig_put)
         monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_list", orig_list)
+        monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_clear", orig_clear)
 
     await _check_reconcile(False)
     await _check_reconcile(True)
     await _check_reconcile(False, fail_list_budget=2)
-    await _check_reconcile(False, fail_after_clear=True)
+    await _check_reconcile(False, fail_clear_once=True)
 
     fake_tq.seed_prompt("shutsleep", step=1)
     orig_put_sleep, orig_list_sleep = fake_tq.async_kv_put, fake_tq.async_kv_list
@@ -1426,3 +1490,111 @@ async def test_default_sync_single_survivor_readiness_and_zero_group_advantage(m
         global_std=True,
     )
     assert torch.equal(omni_nft_adv, torch.zeros_like(omni_nft_adv))
+
+
+@pytest.mark.asyncio
+async def test_abort_reports_failure_when_storage_clear_fails_and_hands_off_cleanup(monkeypatch):
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    fake_tq.seed_prompt("pfail", step=1)
+    fake_tq.fail_on_batch_put = 2
+    orig_clear = fake_tq.async_kv_clear
+
+    async def broken_storage_clear(*, keys, partition_id):
+        del keys, partition_id
+        raise ConnectionError("storage clear unavailable")
+
+    async def mixed_buckets(self, sampling_params, *, session_id, **kwargs):
+        del self, sampling_params, kwargs
+        return _output(step=1, reward=3.0 if session_id == 0 else None, val=session_id + 1)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_clear", broken_storage_clear)
+    worker = _make_worker(mixed_buckets, n=2)
+    await _run(worker, "pfail", step=1)
+
+    tag = fake_tq.tags["train"]["pfail"]
+    assert tag["status"] == "failure"
+    assert tag[TAG_PUBLICATION_STATE] == PUBLICATION_STATE_FAILED
+    assert tag[TAG_PUBLICATION_SESSIONS] == []
+    assert "pfail_0_0" in fake_tq.fields["train"] and "pfail_1_0" in fake_tq.fields["train"]
+
+    def refill_good(count: int) -> int:
+        assert count == 1
+        good = PromptPublication("pgood", 2, attempt_id="g1")
+        for sid in range(2):
+            good.seal(sid)
+            fake_tq.tags["train"][f"pgood_{sid}_0"] = good.row_tag(sid)
+            fake_tq.fields["train"][f"pgood_{sid}_0"] = {"responses": torch.tensor([1.0])}
+        fake_tq.tags["train"]["pgood"] = {"is_prompt": True, **good.commit_tag(1)}
+        return count
+
+    refilled: list[int] = []
+    replay = _make_buffer(async_mode=True, refill_fn=lambda k: refilled.append(k) or refill_good(k))
+    replay._sync_metadata_from_transfer_queue()
+    assert "pfail" in replay.failure_keys["train"] and "pfail" not in replay.running_keys["train"]
+    assert not replay.partitions["train"]
+    assert replay.trajectory_keys_for_uids("train", {"pfail"}) == ["pfail_0_0", "pfail_1_0"]
+
+    await worker.close()
+    worker.raise_if_reward_failed()
+
+    fake_tq.fail_on_batch_put = None
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_clear", orig_clear)
+    evicted_batch, metrics = replay.sample(global_steps=2, partition_id="train", batch_size=1)
+    assert sorted(evicted_batch.keys) == ["pgood_0_0", "pgood_1_0"]
+    assert metrics["training/rollout_failure/evicted_samples"] == 1 and refilled == [1]
+    assert "pfail" not in fake_tq.tags["train"]
+    assert "pfail_0_0" not in fake_tq.fields["train"] and "pfail_1_0" not in fake_tq.fields["train"]
+    fake_tq.kv_clear(keys=["pgood_0_0", "pgood_1_0"], partition_id="train")
+
+    fake_tq.seed_prompt("ptake", step=1)
+    fake_tq.fail_on_batch_put = fake_tq.batch_put_calls + 2
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_clear", broken_storage_clear)
+    old_worker = _make_worker(mixed_buckets, n=2)
+    await _run(old_worker, "ptake", step=1)
+    assert fake_tq.tags["train"]["ptake"]["status"] == "failure" and len(old_worker.background_tasks) == 1
+
+    fake_tq.fail_on_batch_put = None
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_clear", orig_clear)
+    await _run(_make_worker(lambda s, *a, **kw: asyncio.sleep(0, result=_output(step=2)), n=2), "ptake", step=2)
+    await asyncio.gather(*tuple(old_worker.background_tasks))
+    assert fake_tq.tags["train"]["ptake"]["status"] == "finished"
+    sampled, _ = replay.sample(global_steps=3, partition_id="train", batch_size=1)
+    assert sorted(sampled.keys) == ["ptake_0_0", "ptake_1_0"]
+
+
+@pytest.mark.asyncio
+async def test_abort_unclaimed_fallback_surfaces_read_and_failure_write_errors(monkeypatch):
+    fake_tq = _InMemoryTQ().patch(monkeypatch)
+    fake_tq.seed_prompt("bad_uid", step=1)
+    orig_put = fake_tq.async_kv_put
+
+    async def boom_put(*, key, partition_id, tag=None, fields=None):
+        if tag == {"status": "failure"}:
+            raise RuntimeError("fallback failure write boom")
+        return await orig_put(key=key, partition_id=partition_id, tag=tag, fields=fields)
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", boom_put)
+    with pytest.raises(RuntimeError, match="fallback failure write boom"):
+        await PromptPublication.abort_unclaimed("bad_uid", "train", tq_mod=diffusion_agent_loop_tq.tq)
+    assert fake_tq.tags["train"]["bad_uid"]["status"] == "pending"
+
+    worker = _make_worker(lambda *a, **kw: None, n=1)
+    with pytest.raises(RuntimeError, match="fallback failure write boom"):
+        await _run(worker, "bad_uid")
+    assert worker._unresolved_publications == {("train", "bad_uid"): (None, (), True, False)}
+    assert fake_tq.tags["train"]["bad_uid"]["status"] == "pending"
+
+    async def boom_list(partition_id=None):
+        del partition_id
+        raise ConnectionError("fallback prompt read boom")
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_list", boom_list)
+    with pytest.raises(RuntimeError, match="Failed to read prompt state"):
+        await PromptPublication.abort_unclaimed("bad_uid", "train", tq_mod=diffusion_agent_loop_tq.tq)
+    assert fake_tq.tags["train"]["bad_uid"]["status"] == "pending"
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_list", fake_tq.async_kv_list)
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_tq.async_kv_put)
+    await worker.close()
+    assert not worker._unresolved_publications
+    assert fake_tq.tags["train"]["bad_uid"]["status"] == "failure"

@@ -522,7 +522,7 @@ def test_streaming_contract_failure_prevents_incomplete_group_refill(monkeypatch
     assert "broken_0_0" in fake_tq.items["train"]
 
 
-@pytest.mark.parametrize("failure", [None, "init", "fit", "close", "models", "fit_and_close"])
+@pytest.mark.parametrize("failure", [None, "lock", "init", "fit", "close", "models", "fit_and_close"])
 def test_runner_failure_orders_streaming_shutdown(monkeypatch, failure):
     events = []
 
@@ -549,6 +549,7 @@ def test_runner_failure_orders_streaming_shutdown(monkeypatch, failure):
     monkeypatch.setattr("verl_omni.trainer.diffusion.v1.get_diffusion_trainer_cls", lambda mode: lambda config: trainer)
     monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.ray.wait", lambda refs, **kwargs: phase("settled"))
     monkeypatch.setattr("verl_omni.trainer.main_diffusion_v1.ray.get", lambda refs: phase("close"))
+    monkeypatch.setattr("verl_omni.utils.tq_publication.require_global_kv_lock", lambda: phase("lock"))
     monkeypatch.setattr(tq, "init", lambda _: phase("tq_init"))
     monkeypatch.setattr(tq, "close", lambda: phase("tq_close"))
 
@@ -561,8 +562,11 @@ def test_runner_failure_orders_streaming_shutdown(monkeypatch, failure):
             runner.run(_streaming_config())
     else:
         runner.run(_streaming_config())
-    expected = ["tq_init", "init"]
-    if failure != "init":
-        expected += ["fit", "settled", "close"]
-    expected += ["models", "tq_close"]
+    expected = ["tq_init", "lock"]
+    if failure != "lock":
+        expected.append("init")
+        if failure != "init":
+            expected += ["fit", "settled", "close"]
+        expected.append("models")
+    expected.append("tq_close")
     assert events == expected

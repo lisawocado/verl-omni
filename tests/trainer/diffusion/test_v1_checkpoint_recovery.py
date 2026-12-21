@@ -47,11 +47,17 @@ def initialized_tq():
             include_dashboard=False,
             runtime_env={"env_vars": {"PYTHONHASHSEED": "0"}},
         )
+    prev_lock_env = os.environ.get("TQ_ENABLE_KV_GLOBAL_LOCK")
+    os.environ.setdefault("TQ_ENABLE_KV_GLOBAL_LOCK", "1")
     tq.init(OmegaConf.create({"backend": {"SimpleStorage": {"num_data_storage_units": 2}}}))
     try:
         yield
     finally:
         tq.close()
+        if prev_lock_env is None:
+            os.environ.pop("TQ_ENABLE_KV_GLOBAL_LOCK", None)
+        else:
+            os.environ["TQ_ENABLE_KV_GLOBAL_LOCK"] = prev_lock_env
         if owns_ray:
             ray.shutdown()
 
@@ -383,6 +389,59 @@ def test_sealed_publication_cross_worker_retry_and_empty_val_on_real_tq(initiali
         assert replay.get_sampleable_count(global_steps=3, partition_id="train") == 1
         overlap_meta, _ = replay.sample(global_steps=3, partition_id="train", batch_size=1)
         assert len(tq_utils.diffusion_tq_batch_to_dataproto(overlap_meta)) == 2
+
+        from verl_omni.utils.tq_publication import PromptPublication, _has_global_kv_lock
+
+        assert asyncio.run(_has_global_kv_lock(tq)) is True
+        lock_uid = uuid.uuid4().hex
+        tq.kv_batch_put(
+            keys=[lock_uid], partition_id="train", tags=[{"is_prompt": True, "status": "pending", "global_steps": 1}]
+        )
+
+        @ray.remote(num_cpus=0)
+        class _LockProbeActor:
+            def __init__(self) -> None:
+                tq.init()
+                self._release = asyncio.Event()
+                self._entered = asyncio.Event()
+
+            async def hold_claim(self, target_uid: str) -> str:
+                pub = PromptPublication(target_uid, 1, attempt_id="actor1")
+                async with pub.lock_prompt(tq):
+                    await pub.begin(tq)
+                    self._entered.set()
+                    await self._release.wait()
+                    await pub.abort(tq, mark_failure=True, stamp_attempt=True)
+                return pub.attempt_id
+
+            async def wait_entered(self) -> int:
+                await self._entered.wait()
+                return os.getpid()
+
+            async def release(self) -> None:
+                self._release.set()
+
+            async def claim_after(self, target_uid: str) -> tuple[int, bool]:
+                pub = PromptPublication(target_uid, 1, attempt_id="actor2")
+                await pub.begin(tq)
+                return os.getpid(), pub.is_retry
+
+        actor1 = _LockProbeActor.remote()
+        actor2 = _LockProbeActor.remote()
+        try:
+            hold_ref = actor1.hold_claim.remote(lock_uid)
+            pid1 = ray.get(actor1.wait_entered.remote())
+            claim2_ref = actor2.claim_after.remote(lock_uid)
+            ready, _ = ray.wait([claim2_ref], timeout=0.2)
+            assert not ready
+            ray.get(actor1.release.remote())
+            assert ray.get(hold_ref) == "actor1"
+            pid2, saw_retry = ray.get(claim2_ref)
+            assert pid1 != pid2 and saw_retry is True
+            assert tq.kv_list("train")["train"][lock_uid]["publication_writer_id"] == "actor2"
+        finally:
+            ray.kill(actor1)
+            ray.kill(actor2)
     finally:
         existing = list(tq.kv_list("train").get("train", {}))
         if existing:

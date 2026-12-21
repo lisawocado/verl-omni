@@ -44,6 +44,7 @@ from verl_omni.utils.asyncio_utils import await_owned, settle_owned
 from verl_omni.utils.tq_publication import (
     PromptPublication,
     SupersededPublicationError,
+    require_global_kv_lock,
     rollback_trajectory_keys,
 )
 from verl_omni.workers.config.reward import named_streaming_enabled
@@ -72,7 +73,9 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        os.environ.setdefault("TQ_ENABLE_KV_GLOBAL_LOCK", "1")
         tq.init()
+        require_global_kv_lock()
         self.background_tasks = set()
         self._closing = False
         self._fatal_reward_error: str | None = None
@@ -102,22 +105,29 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         if not unresolved:
             return None
         cancel: asyncio.CancelledError | None = None
-        for key, (pub, pending, mark_fail, stamp) in list(unresolved.items()):
-            partition_id, uid = key
-            if pub is None:
-                _res, err, step_cancel = await settle_owned(
-                    PromptPublication.abort_unclaimed(uid, partition_id, tq_mod=tq)
-                )
-                resolved = err is None
-            else:
-                res, err, step_cancel = await settle_owned(
-                    pub.abort(tq, pending_keys=pending, mark_failure=mark_fail, stamp_attempt=stamp)
-                )
-                resolved = err is None and bool(res)
-            if cancel is None and step_cancel is not None:
-                cancel = step_cancel
-            if resolved and unresolved.get(key, (object(),))[0] is pub:
-                unresolved.pop(key, None)
+        for attempt in range(2):
+            for key, (pub, pending, mark_fail, stamp) in list(unresolved.items()):
+                partition_id, uid = key
+                if pub is None:
+                    _res, err, step_cancel = await settle_owned(
+                        PromptPublication.abort_unclaimed(uid, partition_id, tq_mod=tq)
+                    )
+                    resolved = err is None
+                else:
+                    res, err, step_cancel = await settle_owned(
+                        pub.abort(tq, pending_keys=pending, mark_failure=mark_fail, stamp_attempt=stamp)
+                    )
+                    resolved = err is None and (bool(res) or (mark_fail and pub.terminal_recorded))
+                if cancel is None and step_cancel is not None:
+                    cancel = step_cancel
+                if resolved and unresolved.get(key, (object(),))[0] is pub:
+                    unresolved.pop(key, None)
+            if not unresolved or cancel is not None or attempt == 1:
+                break
+            _res, _err, sleep_cancel = await settle_owned(asyncio.sleep(0.02))
+            if sleep_cancel is not None:
+                cancel = sleep_cancel
+                break
         return cancel
 
     async def close_reward_streaming(self) -> None:
