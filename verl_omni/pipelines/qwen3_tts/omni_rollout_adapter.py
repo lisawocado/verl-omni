@@ -27,9 +27,9 @@ from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.pipelines.qwen3_tts.rollout_utils import QWEN3_TTS_REPLAY_KEY, align_audio_codes
 from verl_omni.pipelines.qwen3_tts.talker_forward import (
     NUM_CODEBOOKS,
-    TEXT_PROMPT_TRAILER_TOKENS,
     build_assistant_text,
     load_speaker_xvector,
+    replay_text_ids,
     require_auto_language,
 )
 
@@ -174,16 +174,7 @@ class Qwen3TTSRolloutAdapter(OmniRolloutPipelineBase):
             if len(output.response_logprobs) < len(policy_ids):
                 raise RuntimeError("Qwen3-TTS rollout logprobs are shorter than the policy trajectory.")
             output.response_logprobs = output.response_logprobs[: len(policy_ids)]
-        text_ids = tokenizer(build_assistant_text(text), return_tensors="pt", padding=False)["input_ids"]
-        text_ids = torch.as_tensor(text_ids, dtype=torch.long)
-        if text_ids.ndim == 1:
-            text_ids = text_ids.unsqueeze(0)
-        if text_ids.ndim != 2 or text_ids.shape[1] <= TEXT_PROMPT_TRAILER_TOKENS:
-            raise ValueError("Qwen3-TTS assistant text tokenization returned an invalid sequence.")
-        extra[QWEN3_TTS_REPLAY_KEY] = {
-            "text_ids": text_ids[:, :-TEXT_PROMPT_TRAILER_TOKENS].reshape(-1).tolist(),
-            "audio_codes": codes,
-        }
+        extra[QWEN3_TTS_REPLAY_KEY] = {"text_ids": replay_text_ids(tokenizer, text), "audio_codes": codes}
         del extra["tts_audio_codes"]
         del extra["tts_text"]
         output.prompt_ids = [0]

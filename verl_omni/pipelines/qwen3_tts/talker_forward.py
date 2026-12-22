@@ -26,6 +26,17 @@ def build_assistant_text(text: str) -> str:
     return f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
 
 
+def replay_text_ids(tokenizer, text: str) -> list[int]:
+    """Tokenize ``text`` into the talker replay prefix that the actor adapter consumes."""
+    text_ids = tokenizer(build_assistant_text(text), return_tensors="pt", padding=False)["input_ids"]
+    text_ids = torch.as_tensor(text_ids, dtype=torch.long)
+    if text_ids.ndim == 1:
+        text_ids = text_ids.unsqueeze(0)
+    if text_ids.ndim != 2 or text_ids.shape[1] <= TEXT_PROMPT_TRAILER_TOKENS:
+        raise ValueError("Qwen3-TTS assistant text tokenization returned an invalid sequence.")
+    return text_ids[:, :-TEXT_PROMPT_TRAILER_TOKENS].reshape(-1).tolist()
+
+
 def load_speaker_xvector(path: str) -> torch.Tensor:
     with open(path) as file:
         vector = json.load(file)
